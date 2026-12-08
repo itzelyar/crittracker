@@ -2,7 +2,6 @@ package com.example.crittracker;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientWorldEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.ChatFormatting;
@@ -38,6 +37,7 @@ public class CritTrackerClient implements ClientModInitializer {
 
     private final Map<UUID, HitData> tracked = new HashMap<>();
     private long tickCounter = 0;
+    private Object lastLevel = null;
 
     @Override
     public void onInitializeClient() {
@@ -58,9 +58,16 @@ public class CritTrackerClient implements ClientModInitializer {
             return InteractionResult.PASS; // never cancel the attack
         });
 
-        // 2. Detect deaths each tick
+        // 2. Detect deaths each tick (and reset when the world changes)
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             tickCounter++;
+
+            // New world object = dimension change, joined a server, or left one
+            if (client.level != lastLevel) {
+                tracked.clear();
+                lastLevel = client.level;
+            }
+
             if (client.level == null || client.player == null || tracked.isEmpty()) return;
 
             Iterator<Map.Entry<UUID, HitData>> it = tracked.entrySet().iterator();
@@ -80,10 +87,9 @@ public class CritTrackerClient implements ClientModInitializer {
             }
         });
 
-        // 3. Reset on disconnect / join / dimension change
+        // 3. Reset on disconnect / join
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> tracked.clear());
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> tracked.clear());
-        ClientWorldEvents.AFTER_CLIENT_WORLD_CHANGE.register((client, level) -> tracked.clear());
     }
 
     private static boolean isCrit(LocalPlayer p) {
@@ -105,6 +111,6 @@ public class CritTrackerClient implements ClientModInitializer {
                 .append(Component.literal("You killed " + name + " with " + crits + " critical hits!")
                         .withStyle(ChatFormatting.WHITE));
         // Local chat HUD only; nothing is sent to the server.
-        player.displayClientMessage(msg, false);
+        player.sendSystemMessage(msg);
     }
 }
