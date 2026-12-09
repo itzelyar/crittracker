@@ -139,7 +139,7 @@ public class CritTrackerClient implements ClientModInitializer {
             tickCounter++;
 
             while (menuKey.consumeClick()) {
-                client.setScreen(new MenuScreen());
+              client.gui.setScreen(new MenuScreen());  
             }
 
             // New world object = dimension change, joined a server, or left one
