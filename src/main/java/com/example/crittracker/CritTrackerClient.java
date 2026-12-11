@@ -5,7 +5,6 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
@@ -15,13 +14,13 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
@@ -44,21 +43,22 @@ public class CritTrackerClient implements ClientModInitializer {
 
     private static final String MOD_TITLE = "Elyar's Sword Helper Tool's";
 
-    private static final int KILL_CREDIT_TICKS = 200;     // kill counts if you hit them in the last 10s
-    private static final int IDLE_FORGET_TICKS = 1200;    // forget a player after 60s without hits
-    private static final float FORGET_DISTANCE = 100.0f;  // forget a player 100+ blocks away
-    private static final int MISSING_FORGET_TICKS = 100;  // forget a player out of view for 5s
-    private static final int VANISH_KILL_TICKS = 60;      // player vanishes within 3s of your hit = kill
-    private static final int COMBO_TIMEOUT_TICKS = 60;    // combo resets after 3s without a hit
+    private static final int KILL_CREDIT_TICKS = 200;       // a kill counts if you hit them in the last 10s
+    private static final int IDLE_FORGET_TICKS = 1200;      // forget a player after 60s without hits
+    private static final float FORGET_DISTANCE = 100.0f;    // forget a player 100+ blocks away
+    private static final int MISSING_FORGET_TICKS = 100;    // forget a player out of view for 5s
+    private static final int VANISH_KILL_TICKS = 60;        // vanish/teleport within 3s of your hit = kill
+    private static final int COMBO_TIMEOUT_TICKS = 60;      // combo resets after 3s without a hit
+    private static final double VICTIM_TELEPORT_BLOCKS = 60.0; // they jump this far in one tick = sent away
+    private static final double SELF_TELEPORT_BLOCKS = 50.0;   // you jump this far in one tick = new lobby
 
     // ---- Settings (saved to config/elyars-sword-helper.properties) ----
     private static boolean enabled = true;
     private static boolean killMessage = true;
     private static boolean showCombo = true;
     private static boolean showHit = true;
-    private static boolean pvphcOnly = false;
 
-    // ---- Stats (reset when you die) ----
+    // ---- Stats (reset on death and whenever the server/lobby changes) ----
     private static double longestHit = 0;
     private static int longestCombo = 0;
     private static int currentCombo = 0;
@@ -70,6 +70,7 @@ public class CritTrackerClient implements ClientModInitializer {
         int crits;
         long lastHitTick;
         long missingSince = -1;
+        Vec3 lastPos;
     }
 
     private static final Map<UUID, HitData> tracked = new HashMap<>();
@@ -79,6 +80,7 @@ public class CritTrackerClient implements ClientModInitializer {
     private Object lastLevel = null;
     private float lastHealth = -1f;
     private boolean wasDead = false;
+    private Vec3 lastSelfPos = null;
 
     @Override
     public void onInitializeClient() {
@@ -93,26 +95,10 @@ public class CritTrackerClient implements ClientModInitializer {
                 GLFW.GLFW_KEY_K,
                 category));
 
-        // On-screen display (top-left)
-        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("crittracker", "stats"),
-                (graphics, deltaTracker) -> {
-                    if (!activeHere()) return;
-                    Font font = Minecraft.getInstance().font;
-                    int y = 6;
-                    if (showCombo) {
-                        graphics.text(font, "Longest combo: " + longestCombo, 6, y, 0xFFFFFFFF, true);
-                        y += 11;
-                    }
-                    if (showHit) {
-                        graphics.text(font, String.format(Locale.ROOT, "Longest hit: %.2f", longestHit),
-                                6, y, 0xFFFFFFFF, true);
-                    }
-                });
-
         // 1. Record your attacks on other players
         AttackEntityCallback.EVENT.register((player, level, hand, entity, hitResult) -> {
             if (!level.isClientSide()) return InteractionResult.PASS;
-            if (!activeHere()) return InteractionResult.PASS;
+            if (!enabled) return InteractionResult.PASS;
 
             LocalPlayer self = Minecraft.getInstance().player;
             if (self == null || player != self) return InteractionResult.PASS;
@@ -152,13 +138,21 @@ public class CritTrackerClient implements ClientModInitializer {
                 client.gui.setScreen(new MenuScreen());
             }
 
-            // New world object = dimension change, joined a server, or left one
+            // New world object = switched server/lobby, dimension change, joined or left a server
             if (client.level != lastLevel) {
-                tracked.clear();
+                resetStats();
                 lastLevel = client.level;
                 lastHealth = -1f;
+                lastSelfPos = null;
             }
             if (client.level == null || client.player == null) return;
+
+            // Teleported very far in one tick = sent to another lobby/spawn
+            Vec3 myPos = client.player.position();
+            if (lastSelfPos != null && myPos.distanceTo(lastSelfPos) > SELF_TELEPORT_BLOCKS) {
+                resetStats();
+            }
+            lastSelfPos = myPos;
 
             float hp = client.player.getHealth();
             double lost = (lastHealth >= 0 && hp < lastHealth) ? (lastHealth - hp) : 0;
@@ -184,9 +178,15 @@ public class CritTrackerClient implements ClientModInitializer {
 
                 if (victim != null) {
                     d.missingSince = -1;
-                    if (victim.isDeadOrDying() || victim.getHealth() <= 0.0F) {
+                    Vec3 vp = victim.position();
+                    boolean sentAway = d.lastPos != null
+                            && vp.distanceTo(d.lastPos) > VICTIM_TELEPORT_BLOCKS
+                            && tickCounter - d.lastHitTick <= VANISH_KILL_TICKS;
+                    d.lastPos = vp;
+
+                    if (victim.isDeadOrDying() || victim.getHealth() <= 0.0F || sentAway) {
                         if (tickCounter - d.lastHitTick <= KILL_CREDIT_TICKS) announceKill(client.player, d);
-                        it.remove(); // reset immediately on death
+                        it.remove(); // reset immediately on kill
                     } else if (victim.distanceTo(client.player) >= FORGET_DISTANCE
                             || tickCounter - d.lastHitTick > IDLE_FORGET_TICKS) {
                         it.remove(); // fight over
@@ -202,7 +202,7 @@ public class CritTrackerClient implements ClientModInitializer {
             }
         });
 
-        // 3. Reset when you leave or join a server
+        // 3. Reset when you leave or join a server (including proxy lobby switches)
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> resetStats());
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> resetStats());
     }
@@ -213,15 +213,6 @@ public class CritTrackerClient implements ClientModInitializer {
         currentCombo = 0;
         comboTarget = null;
         tracked.clear();
-    }
-
-    /** True if the mod should be doing anything on the current server. */
-    private static boolean activeHere() {
-        if (!enabled) return false;
-        if (!pvphcOnly) return true;
-        ServerData server = Minecraft.getInstance().getCurrentServer();
-        return server != null && server.ip != null
-                && server.ip.toLowerCase(Locale.ROOT).contains("pvphc.com");
     }
 
     private static boolean isCrit(LocalPlayer p) {
@@ -235,10 +226,21 @@ public class CritTrackerClient implements ClientModInitializer {
     }
 
     private static void announceKill(LocalPlayer player, HitData d) {
-        if (!activeHere() || !killMessage) return;
+        if (!enabled) return;
+        if (killMessage) {
+            sendMessage(player, "You killed " + d.name + " with " + d.crits + " critical hits!");
+        }
+        if (showCombo) {
+            sendMessage(player, "Longest combo: " + longestCombo);
+        }
+        if (showHit) {
+            sendMessage(player, String.format(Locale.ROOT, "Longest hit: %.2f blocks", longestHit));
+        }
+    }
+
+    private static void sendMessage(LocalPlayer player, String text) {
         Component msg = Component.literal("[Crit Tracker] ").withStyle(ChatFormatting.GOLD)
-                .append(Component.literal("You killed " + d.name + " with " + d.crits + " critical hits!")
-                        .withStyle(ChatFormatting.WHITE));
+                .append(Component.literal(text).withStyle(ChatFormatting.WHITE));
         player.sendSystemMessage(msg); // local chat only, nothing goes to the server
     }
 
@@ -257,7 +259,6 @@ public class CritTrackerClient implements ClientModInitializer {
             killMessage = Boolean.parseBoolean(p.getProperty("killMessage", "true"));
             showCombo = Boolean.parseBoolean(p.getProperty("showCombo", "true"));
             showHit = Boolean.parseBoolean(p.getProperty("showHit", "true"));
-            pvphcOnly = Boolean.parseBoolean(p.getProperty("pvphcOnly", "false"));
         } catch (IOException ignored) {
         }
     }
@@ -268,7 +269,6 @@ public class CritTrackerClient implements ClientModInitializer {
         p.setProperty("killMessage", String.valueOf(killMessage));
         p.setProperty("showCombo", String.valueOf(showCombo));
         p.setProperty("showHit", String.valueOf(showHit));
-        p.setProperty("pvphcOnly", String.valueOf(pvphcOnly));
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, MOD_TITLE);
         } catch (IOException ignored) {
@@ -308,7 +308,6 @@ public class CritTrackerClient implements ClientModInitializer {
             rows.add(new Row("Longest combo", () -> showCombo, v -> showCombo = v, null));
             rows.add(new Row("Longest hit", () -> showHit, v -> showHit = v, null));
             rows.add(new Row("Kill message", () -> killMessage, v -> killMessage = v, null));
-            rows.add(new Row("Only on pvphc.com", () -> pvphcOnly, v -> pvphcOnly = v, null));
             rows.add(new Row("Reset stats", null, null, CritTrackerClient::resetStats));
         }
 
