@@ -1,7 +1,11 @@
 package com.example.crittracker;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -23,11 +27,14 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -41,13 +48,14 @@ import java.util.function.Consumer;
 
 public class CritTrackerClient implements ClientModInitializer {
 
-    private static final String MOD_TITLE = "Crit Counter";
+    private static final String MOD_TITLE = "Elyar sword helper tool's";
 
     // ---- Chat prefixes (one per kind of message) ----
-    private static final String PREFIX_CRIT = "[Crit Counter] ";
+    private static final String PREFIX_KILL = "[Kill] ";
     private static final String PREFIX_COMBO = "[Combo] ";
     private static final String PREFIX_HIT = "[Longest Hit] ";
-    private static final String PREFIX_STYLE = "[Playstyle] ";
+    private static final String PREFIX_STYLE = "[Crit Counter] ";
+    private static final String PREFIX_TOP = "[Top 5] ";
 
     private static final int KILL_CREDIT_TICKS = 200;       // a kill counts if you hit them in the last 10s
     private static final int IDLE_FORGET_TICKS = 1200;      // forget a player after 60s without hits
@@ -62,11 +70,14 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final float CLOSE_RANGE = 4.5f;           // swings only count as misses inside this range
     private static final float HIT_ATTRIBUTION_RANGE = 6.0f; // damage you take is blamed on a fighter this close
     private static final int MIN_COMBO_LENGTH = 3;           // a combo is at least 3 hits in a row
-    private static final int CRIT_SPAMMER_MORE_THAN = 10;    // more than 10 crits
-    private static final int COMBO_MASTER_MIN_HITS = 10;     // 10+ hits inside combos
+    private static final int CRIT_SPAMMER_MORE_THAN = 10;    // more than 10 crits = Crit Spammer
+    private static final int COMBO_MASTER_MIN_HITS = 10;     // 10+ hits inside combos = Combo Master
     private static final int WHIFFER_MIN_MISSES = 5;         // 5+ close-range misses = Whiffer
     private static final int FLAWLESS_MIN_SWINGS = 3;        // need at least 3 close swings to be "flawless"
-    // 1 to 4 close-range misses = Sharp Aim
+    // 1 to 4 close-range misses = Sharp Aim. No Crit Spammer / Combo Master = Trader.
+
+    private static final int LEADERBOARD_SIZE = 5;
+    private static final int MIN_RECORD_COMBO = 2;           // combos shorter than this are not ranked
 
     // ---- Settings (saved to config/crit-counter.properties) ----
     private static boolean killMessage = true;
@@ -74,6 +85,7 @@ public class CritTrackerClient implements ClientModInitializer {
     private static boolean showHit = true;
     private static boolean showStyle = true;
     private static boolean showOppStyle = true;
+    private static boolean trackLeaderboard = true;
 
     // ---- Stats (reset on death and whenever the server/lobby/world changes) ----
     private static double longestHit = 0;
@@ -84,6 +96,7 @@ public class CritTrackerClient implements ClientModInitializer {
 
     /** Everything tracked about one fight (you vs one opponent). Removed when the fight ends. */
     private static final class HitData {
+        UUID uuid;
         String name;
         long lastHitTick;
         long missingSince = -1;
@@ -94,6 +107,7 @@ public class CritTrackerClient implements ClientModInitializer {
         int hits;
         int closeSwings;
         int myRun;
+        int bestRun;
         long myRunTick;
         int myComboHits;
 
@@ -110,6 +124,25 @@ public class CritTrackerClient implements ClientModInitializer {
         boolean oppDescended;
     }
 
+    // ---- Leaderboard data (saved to config/crit-counter-stats.json) ----
+    private static final class Entry {
+        String name = "";
+        String uuid = "";
+        int value;
+        String date = "";
+    }
+
+    private static final class LeaderboardData {
+        List<Entry> crits = new ArrayList<>();
+        List<Entry> combos = new ArrayList<>();
+        List<Entry> flawless = new ArrayList<>();
+        Map<String, Entry> victims = new HashMap<>();
+        int totalKills;
+        int flawlessCount;
+    }
+
+    private static LeaderboardData stats = new LeaderboardData();
+
     private static final Map<UUID, HitData> tracked = new HashMap<>();
     private static long tickCounter = 0;
     private static KeyMapping menuKey;
@@ -124,15 +157,40 @@ public class CritTrackerClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         loadConfig();
+        loadStats();
 
         // Keybind that opens the menu (default K, changeable in Controls)
         KeyMapping.Category category =
                 KeyMapping.Category.register(Identifier.fromNamespaceAndPath("crittracker", "main"));
         menuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "Open Crit Counter menu",
+                "Open Elyar sword helper tool's menu",
                 InputConstants.Type.KEYSYM,
                 GLFW.GLFW_KEY_K,
                 category));
+
+        // Client-side commands: /critcounter top, /critcounter reset, /cctop
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> {
+            dispatcher.register(ClientCommands.literal("critcounter")
+                    .then(ClientCommands.literal("top").executes(ctx -> {
+                        printLeaderboard();
+                        return 1;
+                    }))
+                    .then(ClientCommands.literal("reset").executes(ctx -> {
+                        LocalPlayer p = Minecraft.getInstance().player;
+                        if (p != null) {
+                            sendMessage(p, PREFIX_TOP, ChatFormatting.RED,
+                                    "This wipes your whole leaderboard. Type /critcounter reset confirm to do it.");
+                        }
+                        return 1;
+                    }).then(ClientCommands.literal("confirm").executes(ctx -> {
+                        resetLeaderboard();
+                        return 1;
+                    }))));
+            dispatcher.register(ClientCommands.literal("cctop").executes(ctx -> {
+                printLeaderboard();
+                return 1;
+            }));
+        });
 
         // 1. Record your attacks on other players
         AttackEntityCallback.EVENT.register((player, level, hand, entity, hitResult) -> {
@@ -147,6 +205,7 @@ public class CritTrackerClient implements ClientModInitializer {
             UUID id = target.getUUID();
 
             HitData d = tracked.computeIfAbsent(id, k -> new HitData());
+            d.uuid = id;
             d.name = target.getName().getString();
             d.lastHitTick = tickCounter;
             d.hits++;
@@ -155,6 +214,7 @@ public class CritTrackerClient implements ClientModInitializer {
             // Your hit ends their combo on you; it extends your own run on them
             endOppRun(d);
             d.myRun++;
+            if (d.myRun > d.bestRun) d.bestRun = d.myRun;
             d.myRunTick = tickCounter;
 
             // Longest hit: distance from your eyes to the closest point of their hitbox
@@ -355,22 +415,26 @@ public class CritTrackerClient implements ClientModInitializer {
                 && !p.isPassenger();
     }
 
-    private static String describeStyle(int crits, int comboHits, int closeSwings, int hitsLanded) {
+    // ---- Playstyles ----
+    private static String primaryStyle(int crits, int comboHits) {
+        if (crits > CRIT_SPAMMER_MORE_THAN) return "Crit Spammer";
+        if (comboHits >= COMBO_MASTER_MIN_HITS) return "Combo Master";
+        return "Trader";
+    }
+
+    /** Returns null when no accuracy tag applies. */
+    private static String accuracyStyle(int closeSwings, int hitsLanded) {
         int swings = Math.max(closeSwings, hitsLanded);
         int misses = swings - hitsLanded;
+        if (misses >= WHIFFER_MIN_MISSES) return "Whiffer";
+        if (misses == 0) return swings >= FLAWLESS_MIN_SWINGS ? "Flawless Aim" : null;
+        return "Sharp Aim";
+    }
 
-        List<String> tags = new ArrayList<>();
-        if (crits > CRIT_SPAMMER_MORE_THAN) tags.add("Crit Spammer");
-        if (comboHits >= COMBO_MASTER_MIN_HITS) tags.add("Combo Master");
-
-        if (misses >= WHIFFER_MIN_MISSES) {
-            tags.add("Whiffer");                 // 5 or more misses
-        } else if (misses == 0) {
-            if (swings >= FLAWLESS_MIN_SWINGS) tags.add("Flawless Aim");   // no misses at all
-        } else {
-            tags.add("Sharp Aim");               // 1 to 4 misses
-        }
-        return tags.isEmpty() ? "Balanced" : String.join(", ", tags);
+    private static String describeStyle(int crits, int comboHits, int closeSwings, int hitsLanded) {
+        String primary = primaryStyle(crits, comboHits);
+        String accuracy = accuracyStyle(closeSwings, hitsLanded);
+        return accuracy == null ? primary : primary + ", " + accuracy;
     }
 
     private static void announceKill(LocalPlayer player, HitData d) {
@@ -379,7 +443,7 @@ public class CritTrackerClient implements ClientModInitializer {
         endOppRun(d);
 
         if (killMessage) {
-            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
+            sendMessage(player, PREFIX_KILL, ChatFormatting.RED,
                     "You killed " + d.name + " with " + d.crits + " critical hits!");
         }
         if (showCombo) {
@@ -391,21 +455,130 @@ public class CritTrackerClient implements ClientModInitializer {
         }
         if (showStyle) {
             StringBuilder sb = new StringBuilder();
-            sb.append("You defeated ").append(d.name);
-            sb.append(" | Your Style: ")
-                    .append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits));
+            sb.append("You: ").append(d.crits).append(" Crits (")
+                    .append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits)).append(")");
             if (showOppStyle) {
-                sb.append(" | Their Style: ")
-                        .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits));
+                sb.append(" | ").append(d.name).append(": ").append(d.oppCrits).append(" Crits (")
+                        .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits))
+                        .append(")");
             }
-            sendMessage(player, PREFIX_STYLE, ChatFormatting.LIGHT_PURPLE, sb.toString());
+            sendMessage(player, PREFIX_STYLE, ChatFormatting.GOLD, sb.toString());
         }
+        if (trackLeaderboard) recordFight(d);
     }
 
     private static void sendMessage(LocalPlayer player, String prefix, ChatFormatting color, String text) {
         Component msg = Component.literal(prefix).withStyle(color)
                 .append(Component.literal(text).withStyle(ChatFormatting.WHITE));
         player.sendSystemMessage(msg); // local chat only, nothing goes to the server
+    }
+
+    // ---- Leaderboard ----
+    private static Path statsFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("crit-counter-stats.json");
+    }
+
+    private static void loadStats() {
+        Path f = statsFile();
+        if (!Files.exists(f)) return;
+        try (BufferedReader r = Files.newBufferedReader(f)) {
+            LeaderboardData loaded = new Gson().fromJson(r, LeaderboardData.class);
+            if (loaded != null) {
+                if (loaded.crits == null) loaded.crits = new ArrayList<>();
+                if (loaded.combos == null) loaded.combos = new ArrayList<>();
+                if (loaded.flawless == null) loaded.flawless = new ArrayList<>();
+                if (loaded.victims == null) loaded.victims = new HashMap<>();
+                stats = loaded;
+            }
+        } catch (IOException | RuntimeException ignored) {
+        }
+    }
+
+    private static void saveStats() {
+        try (BufferedWriter w = Files.newBufferedWriter(statsFile())) {
+            new GsonBuilder().setPrettyPrinting().create().toJson(stats, w);
+        } catch (IOException | RuntimeException ignored) {
+        }
+    }
+
+    private static void addTop(List<Entry> list, HitData d, int value, String date) {
+        Entry e = new Entry();
+        e.name = d.name;
+        e.uuid = d.uuid == null ? "" : d.uuid.toString();
+        e.value = value;
+        e.date = date;
+        list.add(e);
+        list.sort((a, b) -> Integer.compare(b.value, a.value));
+        while (list.size() > LEADERBOARD_SIZE) list.remove(list.size() - 1);
+    }
+
+    /** Called when a fight ends in a win. */
+    private static void recordFight(HitData d) {
+        String date = LocalDate.now().toString();
+        String uuid = d.uuid == null ? "" : d.uuid.toString();
+
+        stats.totalKills++;
+        Entry victim = stats.victims.computeIfAbsent(uuid.isEmpty() ? d.name : uuid, k -> new Entry());
+        victim.name = d.name;
+        victim.uuid = uuid;
+        victim.value++;
+        victim.date = date;
+
+        if (d.crits > 0) addTop(stats.crits, d, d.crits, date);
+        if (d.bestRun >= MIN_RECORD_COMBO) addTop(stats.combos, d, d.bestRun, date);
+        if ("Flawless Aim".equals(accuracyStyle(d.closeSwings, d.hits))) {
+            stats.flawlessCount++;
+            addTop(stats.flawless, d, d.hits, date);
+        }
+        saveStats();
+    }
+
+    private static void resetLeaderboard() {
+        stats = new LeaderboardData();
+        saveStats();
+        LocalPlayer p = Minecraft.getInstance().player;
+        if (p != null) sendMessage(p, PREFIX_TOP, ChatFormatting.RED, "Leaderboard reset.");
+    }
+
+    private static void printLeaderboard() {
+        LocalPlayer p = Minecraft.getInstance().player;
+        if (p == null) return;
+
+        sendMessage(p, PREFIX_TOP, ChatFormatting.LIGHT_PURPLE, "Most crits in a fight");
+        printEntries(p, stats.crits, "crits");
+
+        sendMessage(p, PREFIX_TOP, ChatFormatting.LIGHT_PURPLE, "Longest combo");
+        printEntries(p, stats.combos, "hits");
+
+        sendMessage(p, PREFIX_TOP, ChatFormatting.LIGHT_PURPLE,
+                "Wins: " + stats.totalKills + " total (most beaten players)");
+        List<Entry> beaten = new ArrayList<>(stats.victims.values());
+        beaten.sort((a, b) -> Integer.compare(b.value, a.value));
+        if (beaten.isEmpty()) {
+            sendMessage(p, "  ", ChatFormatting.GRAY, "No records yet");
+        } else {
+            for (int i = 0; i < Math.min(LEADERBOARD_SIZE, beaten.size()); i++) {
+                Entry e = beaten.get(i);
+                sendMessage(p, "  ", ChatFormatting.GRAY,
+                        (i + 1) + ". " + e.name + " - " + e.value + " wins (last " + e.date + ")");
+            }
+        }
+
+        sendMessage(p, PREFIX_TOP, ChatFormatting.LIGHT_PURPLE,
+                "Flawless Aim fights: " + stats.flawlessCount + " total (most hits landed)");
+        printEntries(p, stats.flawless, "hits");
+    }
+
+    private static void printEntries(LocalPlayer p, List<Entry> list, String unit) {
+        if (list.isEmpty()) {
+            sendMessage(p, "  ", ChatFormatting.GRAY, "No records yet");
+            return;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            Entry e = list.get(i);
+            sendMessage(p, "  ", ChatFormatting.GRAY,
+                    (i + 1) + ". " + e.value + " " + unit + " - " + e.name + " (" + e.date + ")");
+        }
     }
 
     // ---- Config ----
@@ -424,6 +597,7 @@ public class CritTrackerClient implements ClientModInitializer {
             showHit = Boolean.parseBoolean(p.getProperty("showHit", "true"));
             showStyle = Boolean.parseBoolean(p.getProperty("showStyle", "true"));
             showOppStyle = Boolean.parseBoolean(p.getProperty("showOppStyle", "true"));
+            trackLeaderboard = Boolean.parseBoolean(p.getProperty("trackLeaderboard", "true"));
         } catch (IOException ignored) {
         }
     }
@@ -435,6 +609,7 @@ public class CritTrackerClient implements ClientModInitializer {
         p.setProperty("showHit", String.valueOf(showHit));
         p.setProperty("showStyle", String.valueOf(showStyle));
         p.setProperty("showOppStyle", String.valueOf(showOppStyle));
+        p.setProperty("trackLeaderboard", String.valueOf(trackLeaderboard));
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, MOD_TITLE);
         } catch (IOException ignored) {
@@ -446,14 +621,14 @@ public class CritTrackerClient implements ClientModInitializer {
 
         private static final int PANEL_W = 250;
         private static final int HEADER_H = 34;
-        private static final int ROW_H = 22;
+        private static final int ROW_H = 20;
         private static final int PAD = 12;
 
         private static final class Row {
-            final String label;
+            String label;
             final BooleanSupplier get;     // null for a plain action row
             final Consumer<Boolean> set;
-            final Runnable action;
+            Runnable action;
 
             Row(String label, BooleanSupplier get, Consumer<Boolean> set, Runnable action) {
                 this.label = label;
@@ -464,6 +639,8 @@ public class CritTrackerClient implements ClientModInitializer {
         }
 
         private final List<Row> rows = new ArrayList<>();
+        private Row resetRow;
+        private boolean confirmReset = false;
         private int px;
         private int py;
         private int ph;
@@ -475,7 +652,26 @@ public class CritTrackerClient implements ClientModInitializer {
             rows.add(new Row("Longest hit", () -> showHit, v -> showHit = v, null));
             rows.add(new Row("Playstyle detection", () -> showStyle, v -> showStyle = v, null));
             rows.add(new Row("Show opponent's style", () -> showOppStyle, v -> showOppStyle = v, null));
-            rows.add(new Row("Reset stats", null, null, CritTrackerClient::resetStats));
+            rows.add(new Row("Leaderboard tracking", () -> trackLeaderboard, v -> trackLeaderboard = v, null));
+            rows.add(new Row("Show Top 5 in chat", null, null, () -> {
+                printLeaderboard();
+                onClose(); // close the menu so you can see the chat
+            }));
+
+            resetRow = new Row("Reset leaderboard", null, null, null);
+            resetRow.action = () -> {
+                if (confirmReset) {
+                    resetLeaderboard();
+                    confirmReset = false;
+                    resetRow.label = "Reset leaderboard";
+                } else {
+                    confirmReset = true;
+                    resetRow.label = "Click again to confirm reset";
+                }
+            };
+            rows.add(resetRow);
+
+            rows.add(new Row("Reset session stats", null, null, CritTrackerClient::resetStats));
         }
 
         @Override
@@ -509,12 +705,12 @@ public class CritTrackerClient implements ClientModInitializer {
                 if (row.get != null) {
                     boolean on = row.get.getAsBoolean();
                     int bx = px + PAD;
-                    int by = ry + 5;
+                    int by = ry + 4;
                     g.fill(bx, by, bx + 12, by + 12, 0xFF5A6478);
                     g.fill(bx + 1, by + 1, bx + 11, by + 11, on ? 0xFF3DDC84 : 0xFF0E1116);
-                    g.text(font, row.label, bx + 20, ry + 7, 0xFFFFFFFF, true);
+                    g.text(font, row.label, bx + 20, ry + 6, 0xFFFFFFFF, true);
                 } else {
-                    g.text(font, row.label, px + PAD, ry + 7, 0xFFFFD166, true);
+                    g.text(font, row.label, px + PAD, ry + 6, 0xFFFFD166, true);
                 }
             }
         }
@@ -528,6 +724,11 @@ public class CritTrackerClient implements ClientModInitializer {
                     int ry = py + HEADER_H + i * ROW_H;
                     if (mx >= px && mx < px + PANEL_W && my >= ry && my < ry + ROW_H) {
                         Row row = rows.get(i);
+                        // Clicking anything except the reset row cancels a pending reset
+                        if (row != resetRow && confirmReset) {
+                            confirmReset = false;
+                            resetRow.label = "Reset leaderboard";
+                        }
                         if (row.get != null) {
                             row.set.accept(!row.get.getAsBoolean());
                             saveConfig();
