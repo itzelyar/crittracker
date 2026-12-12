@@ -53,10 +53,21 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final double VICTIM_TELEPORT_BLOCKS = 60.0; // they jump this far in one tick = sent away
     private static final double SELF_TELEPORT_BLOCKS = 50.0;   // you jump this far in one tick = new lobby
 
+    // ---- Playstyle rules ----
+    private static final float CLOSE_RANGE = 4.5f;           // swings only count as misses inside this range
+    private static final float HIT_ATTRIBUTION_RANGE = 6.0f; // damage you take is blamed on a fighter this close
+    private static final int MIN_COMBO_LENGTH = 3;           // a combo is at least 3 hits in a row
+    private static final int CRIT_SPAMMER_MORE_THAN = 10;    // more than 10 crits
+    private static final int COMBO_MASTER_MIN_HITS = 10;     // 10+ hits inside combos
+    private static final int WHIFFER_MIN_MISSES = 5;         // 5+ close-range misses
+    private static final int FLAWLESS_MIN_SWINGS = 3;        // need at least 3 close swings to be "flawless"
+
     // ---- Settings (saved to config/crit-counter.properties) ----
     private static boolean killMessage = true;
     private static boolean showCombo = true;
     private static boolean showHit = true;
+    private static boolean showStyle = true;
+    private static boolean showOppStyle = true;
 
     // ---- Stats (reset on death and whenever the server/lobby/world changes) ----
     private static double longestHit = 0;
@@ -65,12 +76,32 @@ public class CritTrackerClient implements ClientModInitializer {
     private static UUID comboTarget = null;
     private static long lastComboHitTick = 0;
 
+    /** Everything tracked about one fight (you vs one opponent). Removed when the fight ends. */
     private static final class HitData {
         String name;
-        int crits;
         long lastHitTick;
         long missingSince = -1;
         Vec3 lastPos;
+
+        // You
+        int crits;
+        int hits;
+        int closeSwings;
+        int myRun;
+        long myRunTick;
+        int myComboHits;
+
+        // Opponent
+        int oppCrits;
+        int oppHits;
+        int oppCloseSwings;
+        int oppRun;
+        long oppRunTick;
+        int oppComboHits;
+        boolean oppLastSwinging;
+        int oppLastSwingTime;
+        double oppLastY = Double.NaN;
+        boolean oppDescended;
     }
 
     private static final Map<UUID, HitData> tracked = new HashMap<>();
@@ -81,6 +112,8 @@ public class CritTrackerClient implements ClientModInitializer {
     private float lastHealth = -1f;
     private boolean wasDead = false;
     private Vec3 lastSelfPos = null;
+    private boolean lastSwinging = false;
+    private int lastSwingTime = 0;
 
     @Override
     public void onInitializeClient() {
@@ -107,17 +140,22 @@ public class CritTrackerClient implements ClientModInitializer {
 
             UUID id = target.getUUID();
 
-            // Crit count for the kill message
             HitData d = tracked.computeIfAbsent(id, k -> new HitData());
             d.name = target.getName().getString();
             d.lastHitTick = tickCounter;
+            d.hits++;
             if (isCrit(self)) d.crits++;
+
+            // Your hit ends their combo on you; it extends your own run on them
+            endOppRun(d);
+            d.myRun++;
+            d.myRunTick = tickCounter;
 
             // Longest hit: distance from your eyes to the closest point of their hitbox
             double dist = Math.sqrt(target.getBoundingBox().distanceToSqr(self.getEyePosition()));
             if (dist > longestHit) longestHit = dist;
 
-            // Combo: hits in a row on the same player
+            // Longest combo: hits in a row on the same player
             if (!id.equals(comboTarget) || tickCounter - lastComboHitTick > COMBO_TIMEOUT_TICKS) {
                 currentCombo = 0;
             }
@@ -145,26 +183,57 @@ public class CritTrackerClient implements ClientModInitializer {
                 lastSelfPos = null;
             }
             if (client.level == null || client.player == null) return;
+            LocalPlayer me = client.player;
 
             // Teleported very far in one tick = sent to another lobby/spawn
-            Vec3 myPos = client.player.position();
+            Vec3 myPos = me.position();
             if (lastSelfPos != null && myPos.distanceTo(lastSelfPos) > SELF_TELEPORT_BLOCKS) {
                 resetStats();
             }
             lastSelfPos = myPos;
 
-            float hp = client.player.getHealth();
-            double lost = (lastHealth >= 0 && hp < lastHealth) ? (lastHealth - hp) : 0;
+            // Health including absorption hearts, so golden apple hearts count as damage too
+            float hp = me.getHealth() + me.getAbsorptionAmount();
+            double lost = (lastHealth >= 0 && hp < lastHealth - 0.001f) ? (lastHealth - hp) : 0;
             lastHealth = hp;
 
             // You died: reset everything
-            boolean dead = client.player.isDeadOrDying();
+            boolean dead = me.isDeadOrDying();
             if (dead && !wasDead) resetStats();
             wasDead = dead;
             if (dead) return;
 
-            // Taking damage or waiting too long breaks your combo
-            if (lost > 0) currentCombo = 0;
+            // Did you start a new swing this tick?
+            boolean mySwinging = me.swinging;
+            int mySwingTime = me.swingTime;
+            boolean mySwingStarted = mySwinging && (!lastSwinging || mySwingTime < lastSwingTime);
+            lastSwinging = mySwinging;
+            lastSwingTime = mySwingTime;
+
+            // Damage you took: breaks your combos, and counts as a hit from the nearest fighter
+            if (lost > 0) {
+                currentCombo = 0;
+                HitData src = null;
+                Player srcPlayer = null;
+                double best = HIT_ATTRIBUTION_RANGE;
+                for (Map.Entry<UUID, HitData> e : tracked.entrySet()) {
+                    Player opp = client.level.getPlayerByUUID(e.getKey());
+                    if (opp == null) continue;
+                    double dd = opp.distanceTo(me);
+                    if (dd <= best) {
+                        best = dd;
+                        src = e.getValue();
+                        srcPlayer = opp;
+                    }
+                }
+                if (src != null) {
+                    endMyRun(src); // they hit you, so your combo on them is over
+                    src.oppHits++;
+                    src.oppRun++;
+                    src.oppRunTick = tickCounter;
+                    if (isOpponentCrit(srcPlayer, src)) src.oppCrits++;
+                }
+            }
             if (currentCombo > 0 && tickCounter - lastComboHitTick > COMBO_TIMEOUT_TICKS) currentCombo = 0;
 
             if (tracked.isEmpty()) return;
@@ -175,8 +244,35 @@ public class CritTrackerClient implements ClientModInitializer {
                 HitData d = entry.getValue();
                 Player victim = client.level.getPlayerByUUID(entry.getKey());
 
+                // Combos that went quiet for 3 seconds are over
+                if (d.myRun > 0 && tickCounter - d.myRunTick > COMBO_TIMEOUT_TICKS) endMyRun(d);
+                if (d.oppRun > 0 && tickCounter - d.oppRunTick > COMBO_TIMEOUT_TICKS) endOppRun(d);
+
                 if (victim != null) {
                     d.missingSince = -1;
+
+                    // Your close-range swings
+                    if (mySwingStarted && victim.distanceTo(me) <= CLOSE_RANGE) d.closeSwings++;
+
+                    // Their close-range swings
+                    boolean vSwinging = victim.swinging;
+                    int vSwingTime = victim.swingTime;
+                    if (vSwinging && (!d.oppLastSwinging || vSwingTime < d.oppLastSwingTime)
+                            && victim.distanceTo(me) <= CLOSE_RANGE) {
+                        d.oppCloseSwings++;
+                    }
+                    d.oppLastSwinging = vSwinging;
+                    d.oppLastSwingTime = vSwingTime;
+
+                    // Are they falling (needed for their crits)?
+                    double vy = victim.getY();
+                    if (victim.onGround()) {
+                        d.oppDescended = false;
+                    } else if (!Double.isNaN(d.oppLastY) && vy < d.oppLastY - 0.003) {
+                        d.oppDescended = true;
+                    }
+                    d.oppLastY = vy;
+
                     Vec3 vp = victim.position();
                     boolean sentAway = d.lastPos != null
                             && vp.distanceTo(d.lastPos) > VICTIM_TELEPORT_BLOCKS
@@ -185,18 +281,18 @@ public class CritTrackerClient implements ClientModInitializer {
 
                     if (isOut(victim)) {
                         // 0 hearts, dead, or switched to spectator
-                        if (tickCounter - d.lastHitTick <= KILL_CREDIT_TICKS) announceKill(client.player, d);
-                        it.remove(); // reset this player's count immediately
+                        if (tickCounter - d.lastHitTick <= KILL_CREDIT_TICKS) announceKill(me, d);
+                        it.remove(); // reset all counters for this fight
                     } else if (sentAway) {
-                        if (d.crits > 0) announceKill(client.player, d);
+                        if (d.crits > 0) announceKill(me, d);
                         it.remove();
-                    } else if (victim.distanceTo(client.player) >= FORGET_DISTANCE
+                    } else if (victim.distanceTo(me) >= FORGET_DISTANCE
                             || tickCounter - d.lastHitTick > IDLE_FORGET_TICKS) {
                         it.remove(); // fight over, no message
                     }
                 } else if (tickCounter - d.lastHitTick <= VANISH_KILL_TICKS) {
                     // Despawned right after your hit (some servers remove players instead of killing them)
-                    if (d.crits > 0) announceKill(client.player, d);
+                    if (d.crits > 0) announceKill(me, d);
                     it.remove();
                 } else {
                     if (d.missingSince < 0) d.missingSince = tickCounter;
@@ -218,6 +314,16 @@ public class CritTrackerClient implements ClientModInitializer {
         tracked.clear();
     }
 
+    private static void endMyRun(HitData d) {
+        if (d.myRun >= MIN_COMBO_LENGTH) d.myComboHits += d.myRun;
+        d.myRun = 0;
+    }
+
+    private static void endOppRun(HitData d) {
+        if (d.oppRun >= MIN_COMBO_LENGTH) d.oppComboHits += d.oppRun;
+        d.oppRun = 0;
+    }
+
     /** A player is "out" at 0 hearts, when dying, or when switched to spectator mode. */
     private static boolean isOut(Player p) {
         return p.isDeadOrDying() || p.getHealth() <= 0.0F || p.isSpectator();
@@ -233,7 +339,36 @@ public class CritTrackerClient implements ClientModInitializer {
                 && !p.isPassenger();
     }
 
+    /** Estimate: the opponent was in the air and falling when they hit you. */
+    private static boolean isOpponentCrit(Player p, HitData d) {
+        return !p.onGround()
+                && d.oppDescended
+                && !p.onClimbable()
+                && !p.isInWater()
+                && !p.hasEffect(MobEffects.BLINDNESS)
+                && !p.isPassenger();
+    }
+
+    private static String describeStyle(int crits, int comboHits, int closeSwings, int hitsLanded) {
+        int swings = Math.max(closeSwings, hitsLanded);
+        int misses = swings - hitsLanded;
+
+        List<String> tags = new ArrayList<>();
+        if (crits > CRIT_SPAMMER_MORE_THAN) tags.add("Crit Spammer");
+        if (comboHits >= COMBO_MASTER_MIN_HITS) tags.add("Combo Master");
+        if (misses >= WHIFFER_MIN_MISSES) {
+            tags.add("Whiffer");
+        } else if (misses == 0 && swings >= FLAWLESS_MIN_SWINGS) {
+            tags.add("Flawless Aim");
+        }
+        return tags.isEmpty() ? "Balanced" : String.join(", ", tags);
+    }
+
     private static void announceKill(LocalPlayer player, HitData d) {
+        // Count any combo still going when the fight ends
+        endMyRun(d);
+        endOppRun(d);
+
         if (killMessage) {
             sendMessage(player, "You killed " + d.name + " with " + d.crits + " critical hits!");
         }
@@ -242,6 +377,17 @@ public class CritTrackerClient implements ClientModInitializer {
         }
         if (showHit) {
             sendMessage(player, String.format(Locale.ROOT, "Longest hit: %.2f blocks", longestHit));
+        }
+        if (showStyle) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("You defeated ").append(d.name).append(" (").append(d.crits).append(" Crits)");
+            sb.append(" | Your Style: ")
+                    .append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits));
+            if (showOppStyle) {
+                sb.append(" | Their Style: ")
+                        .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits));
+            }
+            sendMessage(player, sb.toString());
         }
     }
 
@@ -265,6 +411,8 @@ public class CritTrackerClient implements ClientModInitializer {
             killMessage = Boolean.parseBoolean(p.getProperty("killMessage", "true"));
             showCombo = Boolean.parseBoolean(p.getProperty("showCombo", "true"));
             showHit = Boolean.parseBoolean(p.getProperty("showHit", "true"));
+            showStyle = Boolean.parseBoolean(p.getProperty("showStyle", "true"));
+            showOppStyle = Boolean.parseBoolean(p.getProperty("showOppStyle", "true"));
         } catch (IOException ignored) {
         }
     }
@@ -274,6 +422,8 @@ public class CritTrackerClient implements ClientModInitializer {
         p.setProperty("killMessage", String.valueOf(killMessage));
         p.setProperty("showCombo", String.valueOf(showCombo));
         p.setProperty("showHit", String.valueOf(showHit));
+        p.setProperty("showStyle", String.valueOf(showStyle));
+        p.setProperty("showOppStyle", String.valueOf(showOppStyle));
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, MOD_TITLE);
         } catch (IOException ignored) {
@@ -312,6 +462,8 @@ public class CritTrackerClient implements ClientModInitializer {
             rows.add(new Row("Kill message (crit count)", () -> killMessage, v -> killMessage = v, null));
             rows.add(new Row("Longest combo", () -> showCombo, v -> showCombo = v, null));
             rows.add(new Row("Longest hit", () -> showHit, v -> showHit = v, null));
+            rows.add(new Row("Playstyle detection", () -> showStyle, v -> showStyle = v, null));
+            rows.add(new Row("Show opponent's style", () -> showOppStyle, v -> showOppStyle = v, null));
             rows.add(new Row("Reset stats", null, null, CritTrackerClient::resetStats));
         }
 
