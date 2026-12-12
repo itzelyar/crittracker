@@ -42,7 +42,12 @@ import java.util.function.Consumer;
 public class CritTrackerClient implements ClientModInitializer {
 
     private static final String MOD_TITLE = "Crit Counter";
-    private static final String PREFIX = "[Crit Counter] ";
+
+    // ---- Chat prefixes (one per kind of message) ----
+    private static final String PREFIX_CRIT = "[Crit Counter] ";
+    private static final String PREFIX_COMBO = "[Combo] ";
+    private static final String PREFIX_HIT = "[Longest Hit] ";
+    private static final String PREFIX_STYLE = "[Playstyle] ";
 
     private static final int KILL_CREDIT_TICKS = 200;       // a kill counts if you hit them in the last 10s
     private static final int IDLE_FORGET_TICKS = 1200;      // forget a player after 60s without hits
@@ -59,8 +64,9 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final int MIN_COMBO_LENGTH = 3;           // a combo is at least 3 hits in a row
     private static final int CRIT_SPAMMER_MORE_THAN = 10;    // more than 10 crits
     private static final int COMBO_MASTER_MIN_HITS = 10;     // 10+ hits inside combos
-    private static final int WHIFFER_MIN_MISSES = 5;         // 5+ close-range misses
+    private static final int WHIFFER_MIN_MISSES = 5;         // 5+ close-range misses = Whiffer
     private static final int FLAWLESS_MIN_SWINGS = 3;        // need at least 3 close swings to be "flawless"
+    // 1 to 4 close-range misses = Sharp Aim
 
     // ---- Settings (saved to config/crit-counter.properties) ----
     private static boolean killMessage = true;
@@ -356,10 +362,13 @@ public class CritTrackerClient implements ClientModInitializer {
         List<String> tags = new ArrayList<>();
         if (crits > CRIT_SPAMMER_MORE_THAN) tags.add("Crit Spammer");
         if (comboHits >= COMBO_MASTER_MIN_HITS) tags.add("Combo Master");
+
         if (misses >= WHIFFER_MIN_MISSES) {
-            tags.add("Whiffer");
-        } else if (misses == 0 && swings >= FLAWLESS_MIN_SWINGS) {
-            tags.add("Flawless Aim");
+            tags.add("Whiffer");                 // 5 or more misses
+        } else if (misses == 0) {
+            if (swings >= FLAWLESS_MIN_SWINGS) tags.add("Flawless Aim");   // no misses at all
+        } else {
+            tags.add("Sharp Aim");               // 1 to 4 misses
         }
         return tags.isEmpty() ? "Balanced" : String.join(", ", tags);
     }
@@ -370,29 +379,31 @@ public class CritTrackerClient implements ClientModInitializer {
         endOppRun(d);
 
         if (killMessage) {
-            sendMessage(player, "You killed " + d.name + " with " + d.crits + " critical hits!");
+            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
+                    "You killed " + d.name + " with " + d.crits + " critical hits!");
         }
         if (showCombo) {
-            sendMessage(player, "Longest combo: " + longestCombo);
+            sendMessage(player, PREFIX_COMBO, ChatFormatting.AQUA, "Longest combo: " + longestCombo);
         }
         if (showHit) {
-            sendMessage(player, String.format(Locale.ROOT, "Longest hit: %.2f blocks", longestHit));
+            sendMessage(player, PREFIX_HIT, ChatFormatting.GREEN,
+                    String.format(Locale.ROOT, "Longest hit: %.2f blocks", longestHit));
         }
         if (showStyle) {
             StringBuilder sb = new StringBuilder();
-            sb.append("You defeated ").append(d.name).append(" (").append(d.crits).append(" Crits)");
+            sb.append("You defeated ").append(d.name);
             sb.append(" | Your Style: ")
                     .append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits));
             if (showOppStyle) {
                 sb.append(" | Their Style: ")
                         .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits));
             }
-            sendMessage(player, sb.toString());
+            sendMessage(player, PREFIX_STYLE, ChatFormatting.LIGHT_PURPLE, sb.toString());
         }
     }
 
-    private static void sendMessage(LocalPlayer player, String text) {
-        Component msg = Component.literal(PREFIX).withStyle(ChatFormatting.GOLD)
+    private static void sendMessage(LocalPlayer player, String prefix, ChatFormatting color, String text) {
+        Component msg = Component.literal(prefix).withStyle(color)
                 .append(Component.literal(text).withStyle(ChatFormatting.WHITE));
         player.sendSystemMessage(msg); // local chat only, nothing goes to the server
     }
