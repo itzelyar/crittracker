@@ -51,10 +51,10 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final String MOD_TITLE = "Elyar sword helper tool's";
 
     // ---- Chat prefixes (one per kind of message) ----
-    private static final String PREFIX_KILL = "[Kill] ";
+    private static final String PREFIX_CRIT = "[Crit Counter] ";
     private static final String PREFIX_COMBO = "[Combo] ";
     private static final String PREFIX_HIT = "[Longest Hit] ";
-    private static final String PREFIX_STYLE = "[Crit Counter] ";
+    private static final String PREFIX_STYLE = "[Play Style] ";
     private static final String PREFIX_TOP = "[Top 5] ";
 
     private static final int KILL_CREDIT_TICKS = 200;       // a kill counts if you hit them in the last 10s
@@ -80,7 +80,8 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final int MIN_RECORD_COMBO = 2;           // combos shorter than this are not ranked
 
     // ---- Settings (saved to config/crit-counter.properties) ----
-    private static boolean killMessage = true;
+    private static boolean killMessage = true;     // menu: "Crit Counter"
+    private static boolean showOppCrits = true;    // menu: "Opponent Crit Counter"
     private static boolean showCombo = true;
     private static boolean showHit = true;
     private static boolean showStyle = true;
@@ -297,7 +298,8 @@ public class CritTrackerClient implements ClientModInitializer {
                     src.oppHits++;
                     src.oppRun++;
                     src.oppRunTick = tickCounter;
-                    if (isOpponentCrit(srcPlayer, src)) src.oppCrits++;
+                    // Their crits are needed for the "Opponent Crit Counter" and for their playstyle
+                    if ((showOppCrits || showOppStyle) && isOpponentCrit(srcPlayer, src)) src.oppCrits++;
                 }
             }
             if (currentCombo > 0 && tickCounter - lastComboHitTick > COMBO_TIMEOUT_TICKS) currentCombo = 0;
@@ -443,8 +445,12 @@ public class CritTrackerClient implements ClientModInitializer {
         endOppRun(d);
 
         if (killMessage) {
-            sendMessage(player, PREFIX_KILL, ChatFormatting.RED,
+            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
                     "You killed " + d.name + " with " + d.crits + " critical hits!");
+        }
+        if (showOppCrits) {
+            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
+                    d.name + " landed " + d.oppCrits + " critical hits on you");
         }
         if (showCombo) {
             sendMessage(player, PREFIX_COMBO, ChatFormatting.AQUA, "Longest combo: " + longestCombo);
@@ -455,14 +461,12 @@ public class CritTrackerClient implements ClientModInitializer {
         }
         if (showStyle) {
             StringBuilder sb = new StringBuilder();
-            sb.append("You: ").append(d.crits).append(" Crits (")
-                    .append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits)).append(")");
+            sb.append("You: ").append(describeStyle(d.crits, d.myComboHits, d.closeSwings, d.hits));
             if (showOppStyle) {
-                sb.append(" | ").append(d.name).append(": ").append(d.oppCrits).append(" Crits (")
-                        .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits))
-                        .append(")");
+                sb.append(" | ").append(d.name).append(": ")
+                        .append(describeStyle(d.oppCrits, d.oppComboHits, d.oppCloseSwings, d.oppHits));
             }
-            sendMessage(player, PREFIX_STYLE, ChatFormatting.GOLD, sb.toString());
+            sendMessage(player, PREFIX_STYLE, ChatFormatting.LIGHT_PURPLE, sb.toString());
         }
         if (trackLeaderboard) recordFight(d);
     }
@@ -593,6 +597,7 @@ public class CritTrackerClient implements ClientModInitializer {
             Properties p = new Properties();
             p.load(in);
             killMessage = Boolean.parseBoolean(p.getProperty("killMessage", "true"));
+            showOppCrits = Boolean.parseBoolean(p.getProperty("showOppCrits", "true"));
             showCombo = Boolean.parseBoolean(p.getProperty("showCombo", "true"));
             showHit = Boolean.parseBoolean(p.getProperty("showHit", "true"));
             showStyle = Boolean.parseBoolean(p.getProperty("showStyle", "true"));
@@ -605,6 +610,7 @@ public class CritTrackerClient implements ClientModInitializer {
     private static void saveConfig() {
         Properties p = new Properties();
         p.setProperty("killMessage", String.valueOf(killMessage));
+        p.setProperty("showOppCrits", String.valueOf(showOppCrits));
         p.setProperty("showCombo", String.valueOf(showCombo));
         p.setProperty("showHit", String.valueOf(showHit));
         p.setProperty("showStyle", String.valueOf(showStyle));
@@ -647,7 +653,8 @@ public class CritTrackerClient implements ClientModInitializer {
 
         MenuScreen() {
             super(Component.literal(MOD_TITLE));
-            rows.add(new Row("Kill message (crit count)", () -> killMessage, v -> killMessage = v, null));
+            rows.add(new Row("Crit Counter", () -> killMessage, v -> killMessage = v, null));
+            rows.add(new Row("Opponent Crit Counter", () -> showOppCrits, v -> showOppCrits = v, null));
             rows.add(new Row("Longest combo", () -> showCombo, v -> showCombo = v, null));
             rows.add(new Row("Longest hit", () -> showHit, v -> showHit = v, null));
             rows.add(new Row("Playstyle detection", () -> showStyle, v -> showStyle = v, null));
