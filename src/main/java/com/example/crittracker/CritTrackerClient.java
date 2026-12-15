@@ -58,7 +58,7 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final String PREFIX_TOP = "[Top 5] ";
     private static final String PREFIX_RESET = "[Reset] ";
 
-    private static final int KILL_CREDIT_TICKS = 200;       // a kill counts if you hit them in the last 10s
+    private static final int KILL_CREDIT_TICKS = 200;       // a fight counts if there was action in the last 10s
     private static final int IDLE_FORGET_TICKS = 1200;      // forget a player after 60s without hits
     private static final float FORGET_DISTANCE = 100.0f;    // forget a player 100+ blocks away
     private static final int MISSING_FORGET_TICKS = 100;    // forget a player out of view for 5s
@@ -66,6 +66,10 @@ public class CritTrackerClient implements ClientModInitializer {
     private static final int COMBO_TIMEOUT_TICKS = 60;      // combo resets after 3s without a hit
     private static final double VICTIM_TELEPORT_BLOCKS = 60.0; // they jump this far in one tick = sent away
     private static final double SELF_TELEPORT_BLOCKS = 50.0;   // you jump this far in one tick = new lobby
+
+    // ---- "You died" detection for servers where nobody really dies ----
+    private static final float LOW_HEALTH_FAKE_DEATH = 8.0f; // 4 hearts or less during a fight...
+    private static final int FAKE_DEATH_TICKS = 60;          // ...then sent away within 3 seconds = you lost
 
     // ---- Playstyle rules ----
     private static final float CLOSE_RANGE = 4.5f;           // swings only count as misses inside this range
@@ -95,6 +99,7 @@ public class CritTrackerClient implements ClientModInitializer {
     private static int currentCombo = 0;
     private static UUID comboTarget = null;
     private static long lastComboHitTick = 0;
+    private static long lastLowHealthTick = -100000;
 
     /** Everything tracked about one fight (you vs one opponent). Removed when the fight ends. */
     private static final class HitData {
@@ -245,6 +250,7 @@ public class CritTrackerClient implements ClientModInitializer {
 
             // New world object = switched server/lobby, dimension change, joined or left a server
             if (client.level != lastLevel) {
+                if (client.player != null) maybeFakeDeath(client.player);
                 resetStats();
                 lastLevel = client.level;
                 lastHealth = -1f;
@@ -256,6 +262,7 @@ public class CritTrackerClient implements ClientModInitializer {
             // Teleported very far in one tick = sent to another lobby/spawn
             Vec3 myPos = me.position();
             if (lastSelfPos != null && myPos.distanceTo(lastSelfPos) > SELF_TELEPORT_BLOCKS) {
+                maybeFakeDeath(me);
                 resetStats();
             }
             lastSelfPos = myPos;
@@ -265,11 +272,8 @@ public class CritTrackerClient implements ClientModInitializer {
             double lost = (lastHealth >= 0 && hp < lastHealth - 0.001f) ? (lastHealth - hp) : 0;
             lastHealth = hp;
 
-            // You died: reset everything
-            boolean dead = me.isDeadOrDying();
-            if (dead && !wasDead) resetStats();
-            wasDead = dead;
-            if (dead) return;
+            // Remember when you were low during a fight (used to spot "sent away after losing")
+            if (!tracked.isEmpty() && me.getHealth() <= LOW_HEALTH_FAKE_DEATH) lastLowHealthTick = tickCounter;
 
             // Did you start a new swing this tick?
             boolean mySwinging = me.swinging;
@@ -299,10 +303,21 @@ public class CritTrackerClient implements ClientModInitializer {
                     src.oppHits++;
                     src.oppRun++;
                     src.oppRunTick = tickCounter;
+                    src.lastActivity = tickCounter;
                     // Their crits are needed for the "Opponent Crit Counter" and for their playstyle
                     if ((showOppCrits || showOppStyle) && isOpponentCrit(srcPlayer, src)) src.oppCrits++;
                 }
             }
+
+            // You died (0 hearts, dead or switched to spectator): show the fight summary, then reset
+            boolean dead = isOut(me);
+            if (dead && !wasDead) {
+                announceDeath(me);
+                resetStats();
+            }
+            wasDead = dead;
+            if (dead) return;
+
             if (currentCombo > 0 && tickCounter - lastComboHitTick > COMBO_TIMEOUT_TICKS) currentCombo = 0;
 
             if (tracked.isEmpty()) return;
@@ -385,6 +400,7 @@ public class CritTrackerClient implements ClientModInitializer {
         longestCombo = 0;
         currentCombo = 0;
         comboTarget = null;
+        lastLowHealthTick = -100000;
         tracked.clear();
     }
 
@@ -456,23 +472,44 @@ public class CritTrackerClient implements ClientModInitializer {
         return accuracy == null ? primary : primary + ", " + accuracy;
     }
 
+    // ---- End-of-fight messages ----
     private static void announceKill(LocalPlayer player, HitData d) {
+        announceFight(player, d, true);
+    }
+
+    /** You went down: show the summary for every fight you were in during the last few seconds. */
+    private static void announceDeath(LocalPlayer me) {
+        for (HitData d : new ArrayList<>(tracked.values())) {
+            if (tickCounter - Math.max(d.lastHitTick, d.oppRunTick) <= KILL_CREDIT_TICKS) {
+                announceFight(me, d, false);
+            }
+        }
+    }
+
+    /** Servers that never really kill you just send you away: treat that as a loss if you were low in a fight. */
+    private static void maybeFakeDeath(LocalPlayer me) {
+        if (tickCounter - lastLowHealthTick <= FAKE_DEATH_TICKS) announceDeath(me);
+    }
+
+    private static void announceFight(LocalPlayer player, HitData d, boolean won) {
         // Count any combo still going when the fight ends
         endMyRun(d);
         endOppRun(d);
 
         if (killMessage) {
-            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
-                    "You killed " + d.name + " with " + d.crits + " critical hits!");
+            String text = won
+                    ? "You killed " + d.name + " with " + d.crits + " critical hits!"
+                    : "You lost to " + d.name + " after landing " + d.crits + " critical hits";
+            sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD, text);
         }
         if (showOppCrits) {
             sendMessage(player, PREFIX_CRIT, ChatFormatting.GOLD,
                     d.name + " landed " + d.oppCrits + " critical hits on you");
         }
-        if (showCombo) {
+        if (won && showCombo) {
             sendMessage(player, PREFIX_COMBO, ChatFormatting.AQUA, "Longest combo: " + longestCombo);
         }
-        if (showHit) {
+        if (won && showHit) {
             sendMessage(player, PREFIX_HIT, ChatFormatting.GREEN,
                     String.format(Locale.ROOT, "Longest hit: %.2f blocks", longestHit));
         }
@@ -485,7 +522,7 @@ public class CritTrackerClient implements ClientModInitializer {
             }
             sendMessage(player, PREFIX_STYLE, ChatFormatting.LIGHT_PURPLE, sb.toString());
         }
-        if (trackLeaderboard) recordFight(d);
+        if (won && trackLeaderboard) recordFight(d);
     }
 
     private static void sendMessage(LocalPlayer player, String prefix, ChatFormatting color, String text) {
