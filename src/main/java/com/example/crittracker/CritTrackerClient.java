@@ -303,7 +303,6 @@ public class CritTrackerClient implements ClientModInitializer {
                     src.oppHits++;
                     src.oppRun++;
                     src.oppRunTick = tickCounter;
-                    src.lastActivity = tickCounter;
                     // Their crits are needed for the "Opponent Crit Counter" and for their playstyle
                     if ((showOppCrits || showOppStyle) && isOpponentCrit(srcPlayer, src)) src.oppCrits++;
                 }
